@@ -205,6 +205,8 @@ window.__ModuleLoader__.load({
         'security.grantRow': '{tokens} · {minutes} min left',
         'security.grantRevoke': 'Revoke',
         'security.grantRevokeAll': 'Revoke all',
+        'security.grantBadge': 'Approved',
+        'security.grantRemain': '{minutes} min left',
         'security.grantRevoked': 'Approval revoked.',
         'security.auditHint': 'Log each use (token names and commands, never values)',
         'security.notifyHint': 'Browser notification when a confirmation is waiting',
@@ -390,6 +392,8 @@ window.__ModuleLoader__.load({
         'security.grantRow': '{tokens} · 剩 {minutes} 分钟',
         'security.grantRevoke': '撤销',
         'security.grantRevokeAll': '全部撤销',
+        'security.grantBadge': '已批准',
+        'security.grantRemain': '剩 {minutes} 分钟',
         'security.grantRevoked': '已撤销授权。',
         'security.auditHint': '记录每次使用（只记令牌名和命令，不记值）',
         'security.notifyHint': '有待确认事项时弹浏览器通知',
@@ -559,6 +563,10 @@ window.__ModuleLoader__.load({
 .tv-secondary:disabled{opacity:.55;cursor:default}
 .tv-select{box-sizing:border-box;height:32px;padding:0 8px;border:.5px solid var(--dsw-alias-border-l4);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;flex:1 1 auto;min-width:0}
 .tv-hint{margin:0;color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:19px}
+.tv-grantCards{display:flex;flex-direction:column;gap:8px;padding:2px 0 10px}
+.tv-grantCard{display:flex;flex-direction:column;gap:6px;padding:12px 14px;border:.5px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}
+.tv-grantCardHead{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.tv-grantRemain{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .tv-grants{display:flex;flex-direction:column;gap:6px;padding:2px 0 8px}
 .tv-grantsHead{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .tv-grantRow{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}
@@ -1160,10 +1168,10 @@ window.__ModuleLoader__.load({
       const [tab, setTab] = useState('tokens')
       const [now, setNow] = useState(() => Date.now())
       useEffect(() => {
-        if (pending.approvals.length === 0) return undefined
+        if (pending.approvals.length === 0 && grants.length === 0) return undefined
         const timer = setInterval(() => setNow(Date.now()), 1000)
         return () => clearInterval(timer)
-      }, [pending.approvals.length])
+      }, [pending.approvals.length, grants.length])
 
       const run = async (operation, { notices } = {}) => {
         if (busy) return undefined
@@ -1626,6 +1634,48 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'tv-pending' },
           h('h3', { className: 'tv-listTitle' }, t('pending.title')),
+          grants.length === 0
+            ? null
+            : h(
+                'div',
+                { className: 'tv-grantCards' },
+                h(
+                  'div',
+                  { className: 'tv-grantsHead' },
+                  h('span', { className: 'tv-settingLabel' }, t('security.grantsTitle')),
+                  h('button', {
+                    type: 'button',
+                    className: 'tv-link',
+                    disabled: busy,
+                    onClick: () => revokeGrant(undefined),
+                  }, t('security.grantRevokeAll')),
+                ),
+                grants.map((grant) =>
+                  h(
+                    'div',
+                    { key: grant.session, className: 'tv-grantCard' },
+                    h(
+                      'div',
+                      { className: 'tv-grantCardHead' },
+                      h('span', { className: 'tv-historyBadge tv-history-approved' }, t('security.grantBadge')),
+                      grant.sessionTitle === undefined
+                        ? null
+                        : h('span', { className: 'tv-inline' }, t('pending.fromSessionNamed', { name: grant.sessionTitle })),
+                      h('span', { className: 'tv-pendingSpacer' }),
+                      h('span', { className: 'tv-grantRemain' }, t('security.grantRemain', {
+                        minutes: Math.max(1, Math.ceil(Math.max(0, new Date(grant.expiresAt).getTime() - now) / 60000)),
+                      })),
+                      h('button', {
+                        type: 'button',
+                        className: 'tv-link',
+                        disabled: busy,
+                        onClick: () => revokeGrant(grant.session),
+                      }, t('security.grantRevoke')),
+                    ),
+                    h('p', { className: 'tv-hint' }, `$ ${grant.tokens.join('、')}`),
+                  ),
+                ),
+              ),
           h(
             'div',
             { className: 'tv-subtabs', role: 'tablist' },
@@ -1881,36 +1931,6 @@ window.__ModuleLoader__.load({
                       minutes === 0 ? t('security.grantOff') : t('security.grantMinutesValue', { minutes })),
                   ),
                 ))
-              : null,
-            settings.requireApproval === true && !locked
-              ? h('div', { className: 'tv-grants' },
-                  h('div', { className: 'tv-grantsHead' },
-                    h('span', { className: 'tv-settingLabel' }, t('security.grantsTitle')),
-                    grants.length === 0 ? null : h('button', {
-                      type: 'button',
-                      className: 'tv-link',
-                      disabled: busy,
-                      onClick: () => revokeGrant(undefined),
-                    }, t('security.grantRevokeAll')),
-                  ),
-                  grants.length === 0
-                    ? h('p', { className: 'tv-hint' }, t('security.grantNone'))
-                    : grants.map((grant) =>
-                        h('div', { key: grant.session, className: 'tv-grantRow' },
-                          h('span', { className: 'tv-grantText' },
-                            t('security.grantRow', {
-                              tokens: grant.tokens.join('、'),
-                              minutes: Math.max(1, Math.ceil((grant.remainingMs ?? 0) / 60000)),
-                            })),
-                          h('button', {
-                            type: 'button',
-                            className: 'tv-link',
-                            disabled: busy,
-                            onClick: () => revokeGrant(grant.session),
-                          }, t('security.grantRevoke')),
-                        ),
-                      ),
-                )
               : null,
             h(SettingRow, {
               label: t('security.audit'),
