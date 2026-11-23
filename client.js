@@ -539,7 +539,7 @@ window.__ModuleLoader__.load({
 .tv-subtabs{display:flex;gap:2px;padding:3px;border:.5px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);width:fit-content;max-width:100%}
 .tv-subtab{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 14px;border:none;border-radius:8px;background:0 0;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:20px;cursor:pointer;white-space:nowrap}
 .tv-subtab:hover{color:var(--dsw-alias-label-primary)}
-.tv-subtabActive,.tv-subtabActive:hover{background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.tv-subtabActive,.tv-subtabActive:hover{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 16%,var(--dsw-alias-bg-base));color:var(--dsw-alias-brand-primary);font-weight:500;box-shadow:inset 0 0 0 .5px color-mix(in srgb,var(--dsw-alias-brand-primary) 40%,transparent),0 1px 2px rgba(0,0,0,.06)}
 .tv-historyCard{display:flex;flex-direction:column;gap:6px;padding:12px 14px;border:.5px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}
 .tv-historyHead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
 .tv-historyBadge{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:12px;line-height:1;font-weight:500}
