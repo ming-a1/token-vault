@@ -1586,9 +1586,18 @@ export function apply(ctx, config = {}) {
       }
     })
 
-  /** Answer an untrusted/unauthenticated request; true when it was rejected. */
+  /**
+   * Answer an untrusted/unauthenticated request; true when it was rejected.
+   *
+   * DSH 0.3 removed `connection.requestRejection` and moved route admission to
+   * `webServer` (`auth` defaults to `required`), so on 0.3 the manual fence is
+   * skipped and the route registration itself enforces authentication. Older
+   * compositions still need the manual check.
+   */
   const rejected = (req, res) => {
-    const rejection = ctx.connection.requestRejection(req)
+    const reject = ctx.connection?.requestRejection
+    if (typeof reject !== 'function') return false
+    const rejection = reject.call(ctx.connection, req)
     if (rejection === undefined) return false
     res.statusCode = rejection
     res.end()
