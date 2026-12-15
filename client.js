@@ -240,6 +240,7 @@ window.__ModuleLoader__.load({
         'transfer.hint': 'Accepts a plain .json export or an encrypted .tvault file.',
         'transfer.envHint': 'Parses KEY=value lines (comments and blank lines are ignored).',
         'transfer.envPick': 'Choose .env…',
+        'transfer.envTemplate': 'Download template',
         'transfer.envEntries': '{count} entries found',
         'transfer.envAction': 'Import .env',
         'transfer.exported': 'Exported {count} token(s) to {filename}.',
@@ -428,6 +429,7 @@ window.__ModuleLoader__.load({
         'transfer.hint': '支持明文 .json 导出文件或加密的 .tvault 文件。',
         'transfer.envHint': '解析 KEY=value 行（忽略注释和空行）。',
         'transfer.envPick': '选择 .env 文件…',
+        'transfer.envTemplate': '下载模板',
         'transfer.envEntries': '找到 {count} 条',
         'transfer.envAction': '导入 .env',
         'transfer.exported': '已导出 {count} 个令牌到 {filename}。',
@@ -601,6 +603,23 @@ window.__ModuleLoader__.load({
       anchor.rel = 'noopener'
       anchor.click()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+
+    /** Download the .env import template; the anchor never enters the DOM. */
+    function downloadEnvTemplate() {
+      const template = [
+        '# 令牌库 .env 导入模板',
+        '# 每行一条：名称=令牌值。以 # 开头的行是注释，空行忽略。',
+        '# 名称以字母或下划线开头，只能包含字母、数字、点、横线、下划线。',
+        '# 行首的 export 前缀和成对引号会自动去掉。',
+        '',
+        'GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        'NPM_TOKEN=npm_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        '# 带引号的值也可以（引号会自动去掉）：',
+        'OTHER_SERVICE_TOKEN="quoted-value-here"',
+        '',
+      ].join('\n')
+      download('token-vault-import-template.env', template)
     }
 
     /** Human-readable message for one failed route call. */
@@ -2119,6 +2138,16 @@ window.__ModuleLoader__.load({
               ),
               h('span', { className: 'tv-fileName' }, envImport === null ? t('transfer.noFile') : envImport.name),
               envImport === null ? null : h('span', { className: 'tv-count' }, t('transfer.envEntries', { count: envImport.count })),
+            ),
+            h(
+              'div',
+              { className: 'tv-line' },
+              h('button', {
+                type: 'button',
+                className: 'tv-link',
+                disabled: busy,
+                onClick: downloadEnvTemplate,
+              }, t('transfer.envTemplate')),
             ),
             h(
               'div',
