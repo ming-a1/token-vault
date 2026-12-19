@@ -8,9 +8,12 @@
  * value never reaches arguments, the durable session log, a job record, or a
  * receipt.
  *
- * Tool results are additionally scrubbed (`tools/post-execute`): if a command
- * echoes a variable, the value in the output is replaced by {{token:NAME}} —
- * including URL-encoded, base64, base64url, hex and JSON-escaped variants.
+ * Output is scrubbed at the source and again on the way out: a background
+ * job's output sources scrub each read (holding back a split fragment for the
+ * next read) before it can enter the job ring or task log, foreground results
+ * scrub stdout/stderr before rendering, and `tools/post-execute` scrubs every
+ * tool result — including URL-encoded, base64, base64url, hex and
+ * JSON-escaped variants. Private full-output spill files are scrubbed too.
  *
  * Placeholders are NOT substituted into tool arguments. That design leaked: the
  * jobs registry stores the dispatched command as a job label, so the substituted
@@ -565,6 +568,9 @@ class TokenVault {
   /** Scrub variants per secret, longest value first so a prefix never wins over its superstring. */
   secrets = []
 
+  /** Longest scrub variant; a streaming reader holds back up to this many trailing characters. */
+  maxVariantLength = 0
+
   /** Whether the document on disk is (or will be) encrypted. */
   encrypted = false
 
@@ -647,6 +653,34 @@ class TokenVault {
       .filter((entry) => entry.enabled !== false && entry.value.length >= MIN_SCRUB_LENGTH)
       .map((entry) => ({ name: entry.name, variants: scrubVariants(entry.value) }))
       .sort((left, right) => right.variants[0].length - left.variants[0].length)
+    this.maxVariantLength = 0
+    for (const secret of this.secrets) {
+      for (const variant of secret.variants) {
+        if (variant.length > this.maxVariantLength) this.maxVariantLength = variant.length
+      }
+    }
+  }
+
+  /**
+   * The longest suffix of one output read that is a proper prefix of a scrub
+   * variant, with the token that owns it. A streaming scrubber holds this
+   * fragment back so a value split across two reads is never emitted in halves.
+   *
+   * @param text - raw output read since the previous offset.
+   * @returns the held suffix length and its token name.
+   */
+  pendingSuffix(text) {
+    if (this.secrets.length === 0 || typeof text !== 'string' || text === '') return { length: 0 }
+    const limit = Math.min(text.length, this.maxVariantLength - 1)
+    for (let length = limit; length > 0; length -= 1) {
+      const suffix = text.slice(text.length - length)
+      for (const secret of this.secrets) {
+        for (const variant of secret.variants) {
+          if (variant.length > length && variant.startsWith(suffix)) return { length, name: secret.name }
+        }
+      }
+    }
+    return { length: 0 }
   }
 
   /** Whether calls that need values may run right now. */
@@ -702,6 +736,7 @@ class TokenVault {
     if (!this.encrypted) throw new VaultError('令牌库没有加密，不需要上锁')
     this.tokens.clear()
     this.secrets = []
+    this.maxVariantLength = 0
     this.key = undefined
     this.settings = defaultSettings()
     this.locked = true
@@ -1208,6 +1243,113 @@ function scrubVariants(value) {
   return out
 }
 
+/**
+ * Scrub one output read at the source, before it reaches a job ring, the task
+ * log, a completion notice, or the session. A trailing suffix that could still
+ * grow into a stored value is held back and re-read on the next call: readers
+ * are non-consuming, so the returned offset stays in raw bytes and the next
+ * read starts at the held fragment.
+ *
+ * @param vault - the token vault holding the scrub index.
+ * @param raw - one read from the process output reader.
+ * @param fromByte - the raw byte offset this read started from.
+ * @param final - true once the process has settled; the stream cannot continue.
+ * @returns the scrubbed read with an offset that never skips held bytes.
+ */
+function scrubOutputRead(vault, raw, fromByte, final) {
+  if (raw === undefined || raw === null || typeof raw.text !== 'string' || raw.text === '') return raw
+  // A lossy read already dropped bytes before this text: there is no intact
+  // fragment to hold back, so scrub the tail as a whole.
+  if (raw.lossy === true) return { ...raw, text: vault.scrub(raw.text) }
+  const text = raw.text
+  const tail = vault.pendingSuffix(text)
+  let hold = tail.length
+  if (hold > 0) {
+    const tailStart = text.length - hold
+    // A complete variant ending inside the held suffix must still be scrubbed.
+    let overlapping = false
+    for (const secret of vault.secrets) {
+      for (const variant of secret.variants) {
+        const index = text.lastIndexOf(variant)
+        if (index !== -1 && index + variant.length > tailStart) {
+          overlapping = true
+          break
+        }
+      }
+      if (overlapping) break
+    }
+    if (overlapping) hold = 0
+  }
+  if (final) {
+    if (hold > 0 && hold >= MIN_SCRUB_LENGTH) {
+      const keep = text.slice(0, text.length - hold)
+      return { ...raw, text: `${vault.scrub(keep)}{{token:${tail.name}}}`, nextOffset: raw.nextOffset }
+    }
+    return { ...raw, text: vault.scrub(text), nextOffset: raw.nextOffset }
+  }
+  if (hold === 0) return { ...raw, text: vault.scrub(text), nextOffset: raw.nextOffset }
+  const keep = text.slice(0, text.length - hold)
+  return {
+    ...raw,
+    text: vault.scrub(keep),
+    nextOffset: fromByte + Buffer.byteLength(keep, 'utf8'),
+  }
+}
+
+/**
+ * Replace stored value bytes inside a buffer without decoding the rest of the
+ * stream: spill files can hold binary output, so only exact UTF-8 value bytes
+ * are rewritten.
+ *
+ * @param buffer - full spill file contents.
+ * @param vault - the vault holding the scrub index.
+ * @returns the rewritten buffer, or the same instance when nothing matched.
+ */
+function scrubBuffer(buffer, vault) {
+  let out = buffer
+  for (const secret of vault.secrets) {
+    const replacement = Buffer.from(`{{token:${secret.name}}}`, 'utf8')
+    for (const variant of secret.variants) {
+      const needle = Buffer.from(variant, 'utf8')
+      if (needle.length === 0) continue
+      let index = out.indexOf(needle)
+      if (index === -1) continue
+      const parts = []
+      let start = 0
+      while (index !== -1) {
+        parts.push(out.subarray(start, index), replacement)
+        start = index + needle.length
+        index = out.indexOf(needle, start)
+      }
+      parts.push(out.subarray(start))
+      out = Buffer.concat(parts)
+    }
+  }
+  return out
+}
+
+/**
+ * Scrub every private full-output spill file a `vault_sh` process advertised.
+ * The provider keeps the raw stream there for recovery; after a command that
+ * echoed a value, that file must not keep the plaintext on disk.
+ *
+ * @param paths - spill paths observed on the process's output readers.
+ * @param vault - the vault holding the scrub index.
+ */
+async function scrubSpillFiles(paths, vault) {
+  if (vault.secrets.length === 0 || paths === undefined) return
+  for (const path of paths) {
+    if (typeof path !== 'string' || path === '') continue
+    try {
+      const data = await readFile(path)
+      const next = scrubBuffer(data, vault)
+      if (next !== data) await writeFile(path, next)
+    } catch (error) {
+      vault.logger?.warn?.(`token-vault: could not scrub spill file ${path}: ${String(error)}`)
+    }
+  }
+}
+
 /** JSON response (no-store: the vault is live user state). */
 function sendJson(res, status, payload) {
   res.statusCode = status
@@ -1264,6 +1406,7 @@ const TOOL_USAGE = [
   'Use a token by running the command with `vault_sh` and referencing the token as an exported environment variable',
   '(for example: vault_sh({ description: "check GitHub identity", command: \'curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user\' })).',
   '`vault_sh` accepts `tokens: [NAME]` to export only the named tokens instead of every enabled one.',
+  'Never write a command line containing a token variable into a script and re-parse it through `eval`, `xargs`, or `bash -c`: losing the quotes turns the value into stray arguments, and a failing tool (curl reports unresolvable hosts) prints it in its own error message.',
   'Other tools (including `write` and `edit`, prompts, and hand-offs) treat a placeholder as inert text, so documentation may spell {{token:NAME}} literally.',
   'Add, change, rename, enable/disable or delete tokens in 侧栏 → 令牌库 (Token vault); the agent can only request a save.',
   'When approval mode is on, the user confirms each command — in the session card or the token vault panel, depending on their setting.',
@@ -2227,6 +2370,7 @@ export function apply(ctx, config = {}) {
           'The value never appears in the command text, the session log, or a job record; tool output is scrubbed if a command echoes one.',
           'The command runs under the same sandbox policy, working directory and DSH_* environment as `bash`.',
           '`run_in_background: true` returns a job id immediately (collect with job_output, stop with job_kill; no timeout applies).',
+          'Never route a token variable through `eval`, `xargs`, or a re-quoted command string; quote loss makes tools print the value in their errors.',
           'Use this instead of `bash` whenever a command needs a stored token; `{{token:…}}` placeholders are refused.',
         ].join(' '),
         parameters: {
@@ -2496,14 +2640,35 @@ export function apply(ctx, config = {}) {
               onExpiry: 'none',
             })
             const processRef = {}
+            const spillPaths = new Set()
+            const scrubSpills = async () => {
+              const proc = processRef.proc
+              if (proc !== undefined && typeof proc.result === 'function') {
+                try {
+                  const settled = await proc.result()
+                  if (typeof settled?.stdout?.spillPath === 'string') spillPaths.add(settled.stdout.spillPath)
+                  if (typeof settled?.stderr?.spillPath === 'string') spillPaths.add(settled.stderr.spillPath)
+                } catch {
+                  // The provider-failure result is already reported through the outcome.
+                }
+              }
+              await scrubSpillFiles(spillPaths, vault)
+            }
             const executeSpec = (specWithSignal) => ctx.shell.execute(specWithSignal)
             const jobId = jobs.start({
               kind: SHELL_TOOL_NAME,
               label: args.command,
               ...(exec.callId === undefined ? {} : { toolCall: { callId: exec.callId, rootCallId: exec.rootCallId } }),
               ...(exec.agent?.id === undefined ? {} : { owner: exec.agent.id }),
-              output: jobSources(() => processRef.proc),
-              run: () => startBackgroundRun(executeSpec, spec, processRef, (proc) => jobOutcome(proc)),
+              output: jobSources(vault, () => processRef.proc, spillPaths),
+              run: () => startBackgroundRun(
+                executeSpec,
+                spec,
+                processRef,
+                (proc) => jobOutcome(proc),
+                (text) => vault.scrub(text),
+                scrubSpills,
+              ),
             })
             return { kind: 'background', jobId, cwd: spec.workdir, exports }
           }
@@ -2518,6 +2683,10 @@ export function apply(ctx, config = {}) {
             ...policy === undefined ? {} : { sandboxPolicy: policy },
           })
           const result = await (await ctx.shell.execute(spec)).result()
+          await scrubSpillFiles(
+            new Set([result.stdout.spillPath, result.stderr.spillPath].filter((path) => typeof path === 'string')),
+            vault,
+          )
           return {
             kind: 'foreground',
             cwd: spec.workdir,
@@ -2526,12 +2695,12 @@ export function apply(ctx, config = {}) {
             timedOut: result.timedOut,
             aborted: result.aborted,
             stdout: {
-              text: result.stdout.text,
+              text: vault.scrub(result.stdout.text),
               truncated: result.stdout.truncated,
               ...result.stdout.spillPath === undefined ? {} : { spillPath: result.stdout.spillPath },
             },
             stderr: {
-              text: result.stderr.text,
+              text: vault.scrub(result.stderr.text),
               truncated: result.stderr.truncated,
               ...result.stderr.spillPath === undefined ? {} : { spillPath: result.stderr.spillPath },
             },
@@ -2592,6 +2761,7 @@ export function apply(ctx, config = {}) {
             'Reference tokens as `$NAME` (double quotes or unquoted). Single quotes do not expand variables.',
             'Pass `tokens: [NAME]` when a command should only receive the named tokens instead of all of them.',
             'Values never enter the command text, so they cannot reach the session log, a job record, or a receipt; tool output is scrubbed if a command echoes one.',
+            'Never generate a script line containing a token variable and run it through `eval` / `xargs` / `bash -c` — quote loss turns the value into stray arguments that tools echo back in errors. Reference `$NAME` directly in the `vault_sh` command, or read the environment inside a script.',
             'Never write `{{token:…}}` inside a `bash` or `run_code` call: placeholders are no longer substituted, and such a call is refused.',
             'Everywhere else (documents, prompts, hand-offs) the placeholder stays inert text, so documentation can spell the syntax.',
             'Adding, changing or deleting a token is the user\'s action in 侧栏 → 令牌库 (Token vault); call the `token_vault` tool to re-list them, or `token_vault({ action: "request-save", name, note })` to ask the user to store one.',
@@ -2609,13 +2779,17 @@ export function apply(ctx, config = {}) {
  * @param get - the process handle once the starter spawns it.
  * @returns one non-consuming source per stream, stdout first.
  */
-function jobSources(get) {
+function jobSources(vault, get, spillPaths) {
   return ['stdout', 'stderr'].map((channel) => ({
     channel,
     read(fromByte) {
       const live = get()
       const reader = live?.observed?.[channel]
-      return reader?.readFrom === undefined ? { text: '', nextOffset: fromByte, lossy: false } : reader.readFrom(fromByte)
+      if (reader?.readFrom === undefined) return { text: '', nextOffset: fromByte, lossy: false }
+      const raw = reader.readFrom(fromByte)
+      if (typeof raw?.spillPath === 'string') spillPaths?.add(raw.spillPath)
+      const final = live?.status !== undefined && live.status !== 'running'
+      return scrubOutputRead(vault, raw, fromByte, final)
     },
   }))
 }
@@ -2630,7 +2804,7 @@ function jobSources(get) {
  * @param outcome - projects a settled process onto the job outcome.
  * @returns the hooks the registry drives.
  */
-function startBackgroundRun(executeSpec, spec, processRef, outcome) {
+function startBackgroundRun(executeSpec, spec, processRef, outcome, scrubText = (text) => text, scrubSpills = async () => {}) {
   const controller = new AbortController()
   let proc
   const done = (async () => {
@@ -2642,12 +2816,14 @@ function startBackgroundRun(executeSpec, spec, processRef, outcome) {
       } finally {
         await proc.done
       }
+      await scrubSpills()
       return outcome(proc)
     } catch (error) {
+      await scrubSpills()
       const killedByCancel = controller.signal.aborted && proc === undefined
       return {
         status: killedByCancel ? 'killed' : 'failed',
-        detail: error instanceof Error ? error.message : String(error),
+        detail: scrubText(error instanceof Error ? error.message : String(error)),
       }
     }
   })()
